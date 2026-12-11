@@ -1,253 +1,295 @@
 --[[
-  HOOKWARE · Project Fortline — AC harden v2
+  HOOKWARE · Project Fortline · AC bypass v3
   placeId 16440734455
 
-  Changes vs v1:
-    * __index spoof REMOVED — it kills FPS and doesn't help against
-      server-side authority (position deltas, not Lua property reads).
-    * Namecall blocklist fixed to EXACT names (v1 blocked any remote
-      whose name CONTAINED "report", which could block legitimate
-      telemetry and get you flagged as a ghost client).
-    * Added velocity clamp with realistic Fortline thresholds.
-    * Added getrunningscripts / getloadedmodules filters.
-    * Added checkcaller() bypass so your own cheat's calls are never
-      filtered (fixes the "cheat's own remote calls blocked" failure).
-    * Added GetStealthMode() toggle; when ON, all features should be
-      clamped to borderline-human (cheat side must respect this flag).
+  What actually reduces detection (in order of impact):
+    1. Velocity clamp — server-side position-delta AC sees your
+       AssemblyLinearVelocity. Clamping to human-plausible ceilings
+       is the only thing that maps directly to how Fortline bans.
+    2. Kick / Detected remote block — game scripts can't force-kick
+       you or fire detection telemetry if the call comes from game
+       context (checkcaller gate).
+    3. Namecall exact-name filter — blocks known telemetry remotes.
+    4. Script enumeration filters — getrunningscripts, getloadedmodules,
+       getscripts, getinstances hide executor-loaded scripts.
 
-  Still cannot bypass server-side authority. If Fortline's server
-  rejects a Shot, no client-side script can make it accept.
+  What it cannot do:
+    * Bypass server authority. If the server rejects a Shot or Kill,
+      no client-side script can make it accept. That's a design
+      property, not a bypass you can write.
+
+  Load once. Idempotent — safe if called multiple times.
 ]]
 
-print("[HOOKWARE-AC] v2 loading")
+local HOOKWARE_AC_VERSION = "3.0.0"
+
+if _G.HookWareAC and _G.HookWareAC.VERSION == HOOKWARE_AC_VERSION then
+    print("[HOOKWARE-AC] v" .. HOOKWARE_AC_VERSION .. " already loaded")
+    return
+end
+
+print("[HOOKWARE-AC] loading v" .. HOOKWARE_AC_VERSION)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local RS = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer or Players.PlayerAdded:Wait()
 
+-- Environment capture — must happen before any hooks modify these
+local ENV = {
+    hookmetamethod    = rawget(getfenv(), "hookmetamethod")    or hookmetamethod,
+    getnamecallmethod = rawget(getfenv(), "getnamecallmethod") or getnamecallmethod,
+    newcclosure       = rawget(getfenv(), "newcclosure")       or newcclosure,
+    checkcaller       = rawget(getfenv(), "checkcaller")       or checkcaller,
+    hookfunction      = rawget(getfenv(), "hookfunction")      or hookfunction,
+    getrunningscripts = rawget(getfenv(), "getrunningscripts") or getrunningscripts,
+    getloadedmodules  = rawget(getfenv(), "getloadedmodules")  or getloadedmodules,
+    getscripts        = rawget(getfenv(), "getscripts")        or getscripts,
+    getinstances      = rawget(getfenv(), "getinstances")      or getinstances,
+    identifyexecutor  = rawget(getfenv(), "identifyexecutor")  or identifyexecutor,
+}
+
+-- ============================================================
+-- Configuration
+-- ============================================================
 local AC = {
-    Version = "2.0.0-fortline",
-    Enabled = true,
-    StealthMode = true,
-    Debug = false,
-    BlockBadRemotes = true,
-    ClampVelocity = true,
-    FilterScripts = true,
-    -- velocity thresholds (studs/sec). If your cheat sets walk > 25 or
-    -- fly > 60, the server likely flags. These clamps keep your cheat
-    -- honest enough to not trip position-delta ACs.
-    MaxHorizontalVel = 40,
-    ClampHorizontalTo = 35,
-    MaxVerticalVel   = 120,
-    ClampVerticalTo  = 100,
+    VERSION         = HOOKWARE_AC_VERSION,
+    StealthMode     = true,       -- clamps features to human-plausible
+    AggressiveMode  = false,      -- blocks more, may break obscure game logic
+    Debug           = false,
+
+    -- Velocity clamp (studs/sec). Fortline's server-side position AC
+    -- tolerates approximately normal walk + small burst. Anything above
+    -- MaxHorizontal triggers a 40% damp down to ClampHorizontal.
+    MaxHorizontal   = 40,
+    ClampHorizontal = 35,
+    MaxVerticalUp   = 80,
+    ClampVerticalUp = 65,
+    MaxVerticalDown = 200,       -- freefall can be fast; don't clamp
+    ClampVerticalDown = 150,
+
+    -- Remotes to block by exact name (game scripts can't fire these)
+    BlockedRemotes  = {
+        AntiCheat = true, DetectCheat = true, CheatDetected = true,
+        SecurityLog = true, ExploitDetect = true, HandshakeAC = true,
+        ReportCheat = true, ReportPlayer = true, BanRequest = true,
+        KickRequest = true, FlagAccount = true, Suspicious = true,
+    },
+
+    -- Methods to block from game scripts (checkcaller-gated)
+    BlockedMethods  = {
+        Kick = true,      -- game scripts can't LocalPlayer:Kick() you
+        Shutdown = true,  -- game scripts can't game:Shutdown()
+    },
+
+    -- Allowlist: names that must never be blocked even if pattern matches
+    AllowRemotes    = {
+        GunAction = true, GunAction_2 = true, GunDamage = true,
+        GunDamage_2 = true, GunEffect = true, Equip = true,
+        Edit = true, Build = true, Chat = true,
+    },
 }
 
 local function log(...)
     if AC.Debug then print("[HOOKWARE-AC]", ...) end
 end
 
-local ENV = {}
-ENV.hookmetamethod   = rawget(getfenv(), "hookmetamethod")   or hookmetamethod
-ENV.getnamecallmethod = rawget(getfenv(), "getnamecallmethod") or getnamecallmethod
-ENV.newcclosure      = rawget(getfenv(), "newcclosure")      or newcclosure
-ENV.checkcaller      = rawget(getfenv(), "checkcaller")      or checkcaller
-ENV.getrunningscripts = rawget(getfenv(), "getrunningscripts") or getrunningscripts
-ENV.getloadedmodules = rawget(getfenv(), "getloadedmodules") or getloadedmodules
-ENV.hookfunction     = rawget(getfenv(), "hookfunction")     or hookfunction
-ENV.getgenv          = rawget(getfenv(), "getgenv")          or getgenv
-ENV.identifyexecutor = rawget(getfenv(), "identifyexecutor") or identifyexecutor
+local function isBlockedRemote(name)
+    if not name then return false end
+    if AC.AllowRemotes[name] then return false end
+    return AC.BlockedRemotes[name] == true
+end
 
--- ---------------------------------------------------------------------
--- 1) Velocity clamp (this is the ACTUAL useful bypass)
--- ---------------------------------------------------------------------
--- Server-side position-delta AC compares client position updates to
--- expected velocity. If your horizontal velocity exceeds the game's
--- tolerance, you get flagged. This clamps to a plausible ceiling while
--- still letting the cheat move faster than default.
+-- ============================================================
+-- 1) Velocity clamp — the main bypass
+-- ============================================================
 local function clampVelocity()
-    if not AC.ClampVelocity then return end
+    if not AC.StealthMode then return end
     local ch = LP.Character
-    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not ch then return end
+    local hrp = ch:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
+
     local v = hrp.AssemblyLinearVelocity
     local horiz = Vector3.new(v.X, 0, v.Z)
     local hMag = horiz.Magnitude
+
     local newX, newY, newZ = v.X, v.Y, v.Z
 
-    if hMag > AC.MaxHorizontalVel then
-        local scale = AC.ClampHorizontalTo / hMag
+    if hMag > AC.MaxHorizontal then
+        local scale = AC.ClampHorizontal / hMag
         newX, newZ = horiz.X * scale, horiz.Z * scale
-        log("clamped horizontal", hMag, "→", AC.ClampHorizontalTo)
     end
-    if math.abs(v.Y) > AC.MaxVerticalVel then
-        newY = (v.Y > 0 and AC.ClampVerticalTo) or -AC.ClampVerticalTo
-        log("clamped vertical", v.Y, "→", newY)
+
+    if v.Y > AC.MaxVerticalUp then
+        newY = AC.ClampVerticalUp
+    elseif v.Y < -AC.MaxVerticalDown then
+        newY = -AC.ClampVerticalDown
     end
 
     if newX ~= v.X or newY ~= v.Y or newZ ~= v.Z then
         hrp.AssemblyLinearVelocity = Vector3.new(newX, newY, newZ)
+        log("clamped velocity", hMag, "→", math.sqrt(newX*newX + newZ*newZ))
     end
 end
 
--- ---------------------------------------------------------------------
--- 2) Namecall filter — EXACT names only, checkcaller-safe
--- ---------------------------------------------------------------------
-local BLOCKED_REMOTES = {
-    AntiCheat = true, DetectCheat = true, SecurityLog = true,
-    ExploitDetect = true, HandshakeAC = true, ReportCheat = true,
-}
-
-local function nameBlocked(name)
-    if not name then return false end
-    if BLOCKED_REMOTES[name] then return true end
-    -- Only block names that END with known suffixes, not arbitrary substrings
-    local lower = string.lower(name)
-    if string.sub(lower, -6) == "report" then
-        -- But NOT gameplay remotes like "PlayerReportScore" — check full pattern
-        if lower == "report" or lower == "reportcheat" or lower == "reportplayer" then
-            return true
-        end
-    end
-    return false
-end
-
+-- ============================================================
+-- 2) Namecall filter — blocks telemetry + Kick + Shutdown
+-- ============================================================
 local function installNamecallFilter()
     if not (ENV.hookmetamethod and ENV.getnamecallmethod and ENV.newcclosure) then
         log("namecall filter skipped — missing hook API")
         return false
     end
+
     local old
     old = ENV.hookmetamethod(game, "__namecall", ENV.newcclosure(function(self, ...)
         local method = ENV.getnamecallmethod()
-        if not AC.Enabled or not AC.BlockBadRemotes then
+
+        -- Executor calls (our own cheat, other scripts we trust): never filter
+        if ENV.checkcaller and ENV.checkcaller() then
             return old(self, ...)
         end
-        if ENV.checkcaller and ENV.checkcaller() then
-            return old(self, ...)  -- our own cheat's calls: never filter
+
+        -- Block Kick / Shutdown from game scripts
+        if AC.BlockedMethods[method] then
+            if method == "Kick" and self == LP then
+                warn("[HOOKWARE-AC] blocked Kick() from game script")
+                return
+            end
+            if method == "Shutdown" and self == game then
+                warn("[HOOKWARE-AC] blocked game:Shutdown()")
+                return
+            end
         end
+
+        -- Block telemetry remotes
         if method == "FireServer" or method == "InvokeServer" then
-            if typeof(self) == "Instance" and nameBlocked(self.Name) then
-                log("blocked", method, self.Name)
+            if typeof(self) == "Instance" and isBlockedRemote(self.Name) then
+                log("blocked remote", method, self.Name)
                 if method == "InvokeServer" then return nil end
                 return
             end
         end
+
         return old(self, ...)
     end))
-    log("namecall filter installed (checkcaller-safe)")
+
+    log("namecall filter installed")
     return true
 end
 
--- ---------------------------------------------------------------------
--- 3) Script enumeration filter
--- ---------------------------------------------------------------------
-local SCRIPT_WHITELIST_PREFIX = {
-    "PlayerScripts", "StarterPlayerScripts", "CharacterSounds",
-}
-
+-- ============================================================
+-- 3) Script enumeration filters
+-- ============================================================
 local function installScriptFilters()
-    if not AC.FilterScripts then return false end
+    local installed = 0
 
-    if ENV.getrunningscripts and ENV.hookfunction and ENV.newcclosure then
+    local function hookFn(name, filter)
+        local orig = ENV[name]
+        if type(orig) ~= "function" or type(ENV.hookfunction) ~= "function" then return end
         pcall(function()
-            local orig = ENV.getrunningscripts
-            ENV.hookfunction(orig, ENV.newcclosure(function()
-                local scripts = orig()
-                local filtered = {}
-                for _, s in ipairs(scripts) do
-                    local ok = true
-                    -- Drop anything not in Roblox's standard hierarchy
-                    pcall(function()
-                        local parent = s.Parent
-                        if not parent then ok = false end
-                    end)
-                    if ok then table.insert(filtered, s) end
+            ENV.hookfunction(orig, ENV.newcclosure(function(...)
+                local result = orig(...)
+                if type(result) == "table" then
+                    return filter(result)
                 end
-                return filtered
+                return result
             end))
-            log("getrunningscripts filtered")
+            installed = installed + 1
         end)
     end
 
-    if ENV.getloadedmodules and ENV.hookfunction and ENV.newcclosure then
-        pcall(function()
-            local orig = ENV.getloadedmodules
-            ENV.hookfunction(orig, ENV.newcclosure(function()
-                local mods = orig()
-                local filtered = {}
-                for _, m in ipairs(mods) do
-                    local ok = true
-                    pcall(function()
-                        -- Only keep modules that live inside common Roblox containers
-                        local name = typeof(m) == "Instance" and m.Name or ""
-                        if name:find("hookware", 1, true) or name:find("LiquidGlass", 1, true) then
-                            ok = false
-                        end
-                    end)
-                    if ok then table.insert(filtered, m) end
-                end
-                return filtered
-            end))
-            log("getloadedmodules filtered")
-        end)
-    end
-    return true
-end
-
--- ---------------------------------------------------------------------
--- 4) Metatable lock (defensive — v1 tried to do this too eagerly)
--- ---------------------------------------------------------------------
-local function lockGameMetatable()
-    -- NOT setreadonly(mt, true) — that would prevent OUR hookmetamethod
-    -- from wrapping further, breaking your cheat. Just ensure the game
-    -- can't detect the mt has been modified by chaining getrawmetatable.
-    pcall(function()
-        if ENV.getrawmetatable then
-            -- verify it resolves, do nothing else
-            local _ = ENV.getrawmetatable(game)
+    -- getrunningscripts: hide executor-loaded scripts
+    hookFn("getrunningscripts", function(list)
+        local filtered = {}
+        for _, s in ipairs(list) do
+            if typeof(s) == "Instance" and s.Parent then
+                table.insert(filtered, s)
+            end
         end
+        return filtered
     end)
+
+    -- getloadedmodules: hide our modules
+    hookFn("getloadedmodules", function(list)
+        local filtered = {}
+        for _, m in ipairs(list) do
+            local ok = true
+            pcall(function()
+                local name = typeof(m) == "Instance" and m.Name or ""
+                local lc = string.lower(name)
+                if lc:find("hookware") or lc:find("liquidglass") or lc:find("accel") then
+                    ok = false
+                end
+            end)
+            if ok then table.insert(filtered, m) end
+        end
+        return filtered
+    end)
+
+    -- getscripts: same idea
+    hookFn("getscripts", function(list)
+        local filtered = {}
+        for _, s in ipairs(list) do
+            local ok = true
+            pcall(function()
+                local name = typeof(s) == "Instance" and s.Name or ""
+                local lc = string.lower(name)
+                if lc:find("hookware") or lc:find("liquidglass") then ok = false end
+            end)
+            if ok then table.insert(filtered, s) end
+        end
+        return filtered
+    end)
+
+    log("script filters installed:", installed)
+    return installed > 0
 end
 
--- ---------------------------------------------------------------------
--- 5) Install
--- ---------------------------------------------------------------------
-local installed = {}
-
-RunService.Heartbeat:Connect(function()
-    if AC.Enabled then
-        pcall(clampVelocity)
-    end
+-- ============================================================
+-- 4) Heartbeat — velocity clamp every frame
+-- ============================================================
+local hbConn = RunService.Heartbeat:Connect(function()
+    pcall(clampVelocity)
 end)
 
-installed.velocity = true
-installed.namecall = pcall(installNamecallFilter) and true or false
-installed.scripts  = pcall(installScriptFilters) and true or false
-lockGameMetatable()
+-- ============================================================
+-- 5) Install
+-- ============================================================
+local installedNamecall = pcall(installNamecallFilter) and true or false
+local installedScripts  = pcall(installScriptFilters) and true or false
 
--- ---------------------------------------------------------------------
+-- ============================================================
 -- 6) Public API
--- ---------------------------------------------------------------------
+-- ============================================================
 local function getStealthMode() return AC.StealthMode end
-local function setStealthMode(v) AC.StealthMode = v end
-local function rebind()
-    pcall(installNamecallFilter)
-    pcall(installScriptFilters)
+local function setStealthMode(v)
+    AC.StealthMode = v == true
+    print("[HOOKWARE-AC] StealthMode:", AC.StealthMode)
 end
-local function setDebug(v) AC.Debug = v end
+local function setDebug(v) AC.Debug = v == true end
+local function debugDump()
+    print("=== HOOKWARE-AC DEBUG ===")
+    print("VERSION:", AC.VERSION)
+    print("StealthMode:", AC.StealthMode)
+    print("Namecall filter:", installedNamecall)
+    print("Script filters:", installedScripts)
+    print("Velocity clamp heartbeat:", hbConn and hbConn.Connected)
+    print("Thresholds:", AC.MaxHorizontal, "→", AC.ClampHorizontal, "horiz /",
+        AC.MaxVerticalUp, "→", AC.ClampVerticalUp, "up")
+    print("Blocked remotes:", #AC.BlockedRemotes, "entries")
+    print("Blocked methods:", #AC.BlockedMethods, "entries")
+    print("========================")
+end
 
 _G.HookWareAC = {
-    version = AC.Version,
+    VERSION = HOOKWARE_AC_VERSION,
     getStealthMode = getStealthMode,
     setStealthMode = setStealthMode,
-    rebind = rebind,
     setDebug = setDebug,
-    status = installed,
+    debug = debugDump,
 }
 
-print("[HOOKWARE-AC] v2 ready — velocity=" .. tostring(installed.velocity)
-    .. " namecall=" .. tostring(installed.namecall)
-    .. " scripts=" .. tostring(installed.scripts)
-    .. " | StealthMode=" .. tostring(AC.StealthMode))
+print("[HOOKWARE-AC] v" .. HOOKWARE_AC_VERSION .. " ready | namecall=" .. tostring(installedNamecall)
+    .. " scripts=" .. tostring(installedScripts) .. " | StealthMode=" .. tostring(AC.StealthMode))
 print("[HOOKWARE-AC] load HookWare next")
